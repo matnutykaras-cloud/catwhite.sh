@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# =========================== НАСТРОЙКИ ===========================
+# =========================== НАСТРОЙКИ =========================== 1
 CONFIG_FILE="config.txt"
 OUTPUT_FILE="checked.txt"
 LOG_FILE="catwhite.log"
@@ -10,15 +10,19 @@ REPO_URL="https://raw.githubusercontent.com/matnutykaras-cloud/catwhite.sh/refs/
 
 # Значения по умолчанию
 MAX_CONFIGS=1000
+TARGET_WORKING=100  # Сколько рабочих конфигов нужно найти
 CHECK_URL="https://t.me"
 AUTO_INTERVAL=0  # 0 = отключено
 GITHUB_REPO="matnutykaras-cloud/catwhite.sh"
 GITHUB_BRANCH="main"
 GITHUB_FILE="checked.txt"
+THREADS=10  # Количество параллельных проверок
+CHECK_MODE="mixed"  # mixed, tcp, http, happ
 
 # Путь к Xray
 XRAY_PATH="/usr/local/bin/xray"
 XRAY_CONFIG="/tmp/xray_test_config.json"
+TEMP_DIR="/tmp/catwhite"
 
 # =========================== ИСТОЧНИКИ ===========================
 SOURCES=(
@@ -105,40 +109,48 @@ load_config() {
 save_config() {
   cat > "$CONFIG_FILE" <<EOF
 MAX_CONFIGS=$MAX_CONFIGS
+TARGET_WORKING=$TARGET_WORKING
 CHECK_URL="$CHECK_URL"
 AUTO_INTERVAL=$AUTO_INTERVAL
 GITHUB_REPO="$GITHUB_REPO"
 GITHUB_BRANCH="$GITHUB_BRANCH"
 GITHUB_FILE="$GITHUB_FILE"
+THREADS=$THREADS
+CHECK_MODE="$CHECK_MODE"
 EOF
 }
 
 show_menu() {
   clear
   echo "================================"
-  echo "🐱 CatWhiteVPN - Менеджер v3.0"
+  echo "🐱 CatWhiteVPN - Менеджер v4.0"
   echo "================================"
   echo "1. Парсить и проверять конфиги"
-  echo "2. Настроить URL для GET-проверки"
-  echo "3. Показать статистику"
-  echo "4. Настроить автозапуск (интервал)"
-  echo "5. Настроить количество конфигов"
-  echo "6. Перезагрузить ноутбук"
-  echo "7. Залить на GitHub"
-  echo "8. Обновить скрипт"
-  echo "9. Выйти"
+  echo "2. Настроить URL для проверки"
+  echo "3. Настроить режим проверки"
+  echo "4. Настроить количество потоков"
+  echo "5. Настроить кол-во рабочих конфигов"
+  echo "6. Настроить автозапуск (интервал)"
+  echo "7. Показать статистику"
+  echo "8. Выключить ноутбук"
+  echo "9. Перезагрузить ноутбук"
+  echo "10. Залить на GitHub"
+  echo "11. Обновить скрипт"
+  echo "12. Выйти"
   echo "================================"
   echo "📊 Текущие настройки:"
   echo "  URL проверки: $CHECK_URL"
   echo "  Макс. конфигов: $MAX_CONFIGS"
+  echo "  Нужно рабочих: $TARGET_WORKING"
+  echo "  Потоков: $THREADS"
+  echo "  Режим: $CHECK_MODE"
   echo "  Автоинтервал: ${AUTO_INTERVAL}h"
-  echo "  GitHub: $GITHUB_REPO"
   echo "================================"
   read -p "Выберите пункт: " choice
 }
 
 setup_check_url() {
-  read -p "Введите URL для GET-проверки (например, https://t.me): " new_url
+  read -p "Введите URL для проверки (например, https://t.me): " new_url
   if [[ -n "$new_url" ]]; then
     CHECK_URL="$new_url"
     save_config
@@ -146,14 +158,38 @@ setup_check_url() {
   fi
 }
 
-setup_max_configs() {
-  read -p "Введите максимальное количество конфигов (100-5000): " new_max
-  if [[ "$new_max" =~ ^[0-9]+$ ]] && [[ $new_max -ge 100 ]] && [[ $new_max -le 5000 ]]; then
-    MAX_CONFIGS=$new_max
+setup_check_mode() {
+  echo "Выберите режим проверки:"
+  echo "  mixed - Сначала TCP, если ОК - HTTP"
+  echo "  tcp   - Только TCP-соединение"
+  echo "  http  - Только HTTP-запрос"
+  echo "  happ  - Проверка через Happ-метод (получение данных)"
+  read -p "Режим [mixed/tcp/http/happ]: " new_mode
+  case $new_mode in
+    mixed|tcp|http|happ) CHECK_MODE="$new_mode"; save_config; log "✅ Режим: $CHECK_MODE" ;;
+    *) echo "❌ Неверный режим" ;;
+  esac
+}
+
+setup_threads() {
+  read -p "Введите количество потоков (1-50): " new_threads
+  if [[ "$new_threads" =~ ^[0-9]+$ ]] && [[ $new_threads -ge 1 ]] && [[ $new_threads -le 50 ]]; then
+    THREADS=$new_threads
     save_config
-    log "✅ Максимум конфигов обновлён: $MAX_CONFIGS"
+    log "✅ Потоков: $THREADS"
   else
-    echo "❌ Введите число от 100 до 5000"
+    echo "❌ Введите число от 1 до 50"
+  fi
+}
+
+setup_target_working() {
+  read -p "Сколько рабочих конфигов нужно найти (10-5000): " new_target
+  if [[ "$new_target" =~ ^[0-9]+$ ]] && [[ $new_target -ge 10 ]] && [[ $new_target -le 5000 ]]; then
+    TARGET_WORKING=$new_target
+    save_config
+    log "✅ Цель: $TARGET_WORKING рабочих конфигов"
+  else
+    echo "❌ Введите число от 10 до 5000"
   fi
 }
 
@@ -166,13 +202,24 @@ setup_auto_interval() {
     if [[ $AUTO_INTERVAL -gt 0 ]]; then
       SCRIPT_PATH=$(realpath "$0")
       (crontab -l 2>/dev/null | grep -v "$SCRIPT_NAME"; echo "0 */$AUTO_INTERVAL * * * /bin/bash $SCRIPT_PATH --auto") | crontab -
-      log "✅ Автозапуск установлен: каждые $AUTO_INTERVAL часов"
+      log "✅ Автозапуск: каждые $AUTO_INTERVAL часов"
     else
       crontab -l 2>/dev/null | grep -v "$SCRIPT_NAME" | crontab -
       log "✅ Автозапуск отключён"
     fi
   else
     echo "❌ Введите число от 0 до 168"
+  fi
+}
+
+shutdown_system() {
+  echo "⚠️  Вы уверены, что хотите выключить ноутбук? (yes/no)"
+  read -p "> " confirm
+  if [[ "$confirm" == "yes" ]]; then
+    log "🔄 Выключение..."
+    sudo shutdown -h now
+  else
+    echo "✅ Отменено"
   fi
 }
 
@@ -187,32 +234,38 @@ reboot_system() {
   fi
 }
 
-# Функция проверки конфига через реальный Xray
-check_config() {
-  local config_line="$1"
-  local test_url="$2"
+# Парсинг конфига
+parse_config_line() {
+  local line="$1"
+  local address=$(echo "$line" | grep -oP '@\K[^:]+')
+  local port=$(echo "$line" | grep -oP ':\K[0-9]+(?=\?)')
+  local uuid=$(echo "$line" | grep -oP '(?<=vless://)[^@]+')
+  local sni=$(echo "$line" | grep -oP 'sni=\K[^&]+')
+  local public_key=$(echo "$line" | grep -oP 'pbk=\K[^&]+')
+  local short_id=$(echo "$line" | grep -oP 'sid=\K[^&]+')
   
-  # Проверяем, что Xray установлен
-  if [[ ! -x "$XRAY_PATH" ]]; then
-    log "❌ Xray не найден! Установи: sudo bash -c \"\$(curl -L https://github.com/XTLS/Xray-install/raw/main/install-release.sh)\" @ install"
-    return 1
-  fi
-  
-  # Парсим параметры из конфига
-  local address=$(echo "$config_line" | grep -oP '@\K[^:]+')
-  local port=$(echo "$config_line" | grep -oP ':\K[0-9]+(?=\?)')
-  local uuid=$(echo "$config_line" | grep -oP '(?<=vless://)[^@]+')
-  local sni=$(echo "$config_line" | grep -oP 'sni=\K[^&]+')
-  local public_key=$(echo "$config_line" | grep -oP 'pbk=\K[^&]+')
-  local short_id=$(echo "$config_line" | grep -oP 'sid=\K[^&]+')
-  
-  # Проверяем, что все параметры есть
   if [[ -z "$address" || -z "$port" || -z "$uuid" || -z "$sni" || -z "$public_key" ]]; then
     return 1
   fi
   
+  echo "$address|$port|$uuid|$sni|$public_key|$short_id"
+}
+
+# Реальная проверка конфига через Xray с поддержкой режимов
+check_config() {
+  local config_line="$1"
+  local test_url="$2"
+  
+  local parsed=$(parse_config_line "$config_line")
+  if [[ $? -ne 0 ]]; then return 1; fi
+  
+  IFS='|' read -r address port uuid sni public_key short_id <<< "$parsed"
+  
   # Создаём временный конфиг для Xray
-  cat > "$XRAY_CONFIG" <<EOF
+  mkdir -p "$TEMP_DIR"
+  local xray_config="$TEMP_DIR/config_$$.json"
+  
+  cat > "$xray_config" <<EOF
 {
   "log": {"loglevel": "error"},
   "inbounds": [{
@@ -247,74 +300,158 @@ check_config() {
 EOF
 
   # Запускаем Xray
-  $XRAY_PATH -config "$XRAY_CONFIG" > /dev/null 2>&1 &
+  $XRAY_PATH -config "$xray_config" > /dev/null 2>&1 &
   local xray_pid=$!
-  sleep 2
+  sleep 1.5
   
-  # Проверяем через curl с SOCKS5 прокси
-  local response=$(curl -s -x socks5h://127.0.0.1:10808 -m 5 "$test_url" 2>/dev/null | head -c 1000)
-  local curl_exit=$?
+  local result=1
+  
+  case "$CHECK_MODE" in
+    tcp)
+      # Только TCP-соединение
+      if timeout 3 nc -z 127.0.0.1 10808 2>/dev/null; then
+        result=0
+      fi
+      ;;
+    http)
+      # Только HTTP-запрос
+      if curl -s -x socks5h://127.0.0.1:10808 -m 5 "$test_url" > /dev/null 2>&1; then
+        result=0
+      fi
+      ;;
+    happ)
+      # Happ-метод: проверяем, что приходит ответ с данными
+      local response=$(curl -s -x socks5h://127.0.0.1:10808 -m 5 "$test_url" 2>/dev/null)
+      if [[ -n "$response" ]] && [[ $(echo "$response" | wc -c) -gt 100 ]]; then
+        result=0
+      fi
+      ;;
+    mixed|*)
+      # Сначала TCP, если ОК - HTTP
+      if timeout 3 nc -z 127.0.0.1 10808 2>/dev/null; then
+        if curl -s -x socks5h://127.0.0.1:10808 -m 3 "$test_url" > /dev/null 2>&1; then
+          result=0
+        fi
+      fi
+      ;;
+  esac
   
   # Убиваем Xray
   kill $xray_pid 2>/dev/null
-  rm -f "$XRAY_CONFIG"
+  rm -f "$xray_config"
   
-  if [[ $curl_exit -eq 0 && -n "$response" ]]; then
-    return 0
-  else
-    return 1
-  fi
+  return $result
 }
 
+# Многопоточная проверка с целью набрать N рабочих
 parse_and_check() {
-  log "🚀 Запуск парсинга и проверки..."
-  local temp_file="/tmp/configs_raw.txt"
-  local checked_file="/tmp/configs_checked.txt"
+  log "🚀 Запуск парсинга и многопоточной проверки..."
+  log "📊 Нужно найти: $TARGET_WORKING рабочих конфигов"
+  log "🔧 Потоков: $THREADS, Режим: $CHECK_MODE"
   
+  local temp_file="$TEMP_DIR/raw.txt"
+  local checked_file="$TEMP_DIR/checked.txt"
+  local filtered_file="$TEMP_DIR/filtered.txt"
+  local queue_file="$TEMP_DIR/queue.txt"
+  
+  mkdir -p "$TEMP_DIR"
   > "$temp_file"
   > "$checked_file"
-
+  
   # Скачиваем все источники
+  log "📥 Скачивание источников..."
   for url in "${SOURCES[@]}"; do
-    log "📥 Загрузка: $url"
     curl -sL --connect-timeout 10 "$url" >> "$temp_file" 2>/dev/null
-    sleep 0.3
+    echo -n "."
   done
-
-  # Фильтруем только vless-конфиги
-  grep -E '^vless://' "$temp_file" | head -n $MAX_CONFIGS > /tmp/configs_filtered.txt
-  local total_configs=$(wc -l < /tmp/configs_filtered.txt)
+  echo " ✓"
+  
+  # Фильтруем
+  grep -E '^vless://' "$temp_file" | head -n $MAX_CONFIGS > "$filtered_file"
+  local total_configs=$(wc -l < "$filtered_file")
   log "📊 Найдено конфигов: $total_configs"
-
+  
   if [[ $total_configs -eq 0 ]]; then
-    log "❌ Конфиги не найдены! Проверь источники."
+    log "❌ Конфиги не найдены!"
     return
   fi
-
-  # Проверяем каждый
-  local checked=0
-  local passed=0
   
-  while IFS= read -r line; do
-    ((checked++))
-    echo -ne "\r🔄 Проверка $checked/$total_configs (найдено: $passed)..."
+  # Создаём очередь
+  cat "$filtered_file" > "$queue_file"
+  
+  # Многопоточная проверка
+  local working_count=0
+  local checked_count=0
+  local failed_count=0
+  local stop_flag=0
+  
+  check_one() {
+    local id=$1
+    local my_queue="$TEMP_DIR/queue_$id.txt"
+    local my_results="$TEMP_DIR/results_$id.txt"
     
-    if check_config "$line" "$CHECK_URL"; then
-      echo "$line" >> "$checked_file"
-      ((passed++))
-    fi
-  done < /tmp/configs_filtered.txt
-
-  echo ""
-
-  # Сохраняем результат
+    while [[ $stop_flag -eq 0 ]]; do
+      # Блокировка для чтения из очереди
+      (
+        flock -x 200
+        if [[ ! -s "$queue_file" ]]; then
+          echo "" > "$my_queue"
+          return
+        fi
+        head -n 1 "$queue_file" > "$my_queue"
+        sed -i '1d' "$queue_file"
+        flock -u 200
+      ) 200>"$TEMP_DIR/queue.lock"
+      
+      local line=$(cat "$my_queue" 2>/dev/null)
+      if [[ -z "$line" ]]; then
+        break
+      fi
+      
+      echo -ne "\r🔄 Проверено: $((++checked_count)) | Найдено: $working_count | Ошибок: $failed_count"
+      
+      if check_config "$line" "$CHECK_URL"; then
+        echo "$line" >> "$my_results"
+        echo $((++working_count)) > "$TEMP_DIR/working_count.txt"
+      else
+        echo $((++failed_count)) > "$TEMP_DIR/failed_count.txt"
+      fi
+      
+      # Проверяем, достигли ли цели
+      local current_working=$(cat "$TEMP_DIR/working_count.txt" 2>/dev/null || echo 0)
+      if [[ $current_working -ge $TARGET_WORKING ]]; then
+        stop_flag=1
+        break
+      fi
+      
+      # Если очередь пуста
+      if [[ ! -s "$queue_file" ]]; then
+        break
+      fi
+    done
+  }
+  
+  export -f check_config parse_config_line check_one
+  export CHECK_URL CHECK_MODE XRAY_PATH TEMP_DIR TARGET_WORKING
+  
+  # Запускаем потоки
+  for ((i=1; i<=THREADS; i++)); do
+    check_one $i &
+  done
+  
+  wait
+  
+  # Собираем результаты
+  cat "$TEMP_DIR"/results_*.txt 2>/dev/null > "$checked_file"
+  working_count=$(cat "$TEMP_DIR/working_count.txt" 2>/dev/null || echo 0)
+  
+  # Сохраняем
   cp "$checked_file" "$OUTPUT_FILE"
   local final_count=$(wc -l < "$OUTPUT_FILE")
   
-  log "✅ Готово! Рабочих конфигов: $final_count из $total_configs"
+  log "✅ Готово! Рабочих конфигов: $final_count"
   log "📁 Сохранено в: $OUTPUT_FILE"
   
-  # Показываем первые 5
   if [[ $final_count -gt 0 ]]; then
     echo -e "\n📋 Примеры рабочих конфигов:"
     head -n 5 "$OUTPUT_FILE" | while read -r line; do
@@ -328,12 +465,10 @@ push_to_github() {
     echo "❌ Git не установлен. Установи: sudo apt install git"
     return
   fi
-
   if [[ ! -f "$OUTPUT_FILE" ]]; then
-    echo "❌ Файл $OUTPUT_FILE не найден. Сначала запусти парсинг."
+    echo "❌ Файл $OUTPUT_FILE не найден."
     return
   fi
-
   echo "📤 Заливаем на GitHub..."
   git add "$OUTPUT_FILE" "$CONFIG_FILE" "$LOG_FILE"
   git commit -m "Auto-update: $(date '+%Y-%m-%d %H:%M:%S')"
@@ -344,22 +479,12 @@ push_to_github() {
 update_script() {
   echo "🔄 Проверяю обновления..."
   local temp_file="/tmp/${SCRIPT_NAME}.new"
-  
   curl -sL "$REPO_URL" -o "$temp_file"
-  
-  if [[ $? -ne 0 ]]; then
+  if [[ $? -ne 0 || ! -s "$temp_file" ]]; then
     echo "❌ Не удалось скачать новую версию"
     return
   fi
-  
-  # Проверяем, что скачался скрипт
-  if [[ ! -s "$temp_file" ]]; then
-    echo "❌ Пустой файл"
-    return
-  fi
-  
-  # Проверяем версию (есть ли строка v3.0)
-  if grep -q "CatWhiteVPN - Менеджер v3.0" "$temp_file"; then
+  if grep -q "CatWhiteVPN - Менеджер v4.0" "$temp_file"; then
     echo "✅ Новая версия найдена!"
     cp "$temp_file" "$SCRIPT_PATH"
     chmod +x "$SCRIPT_PATH"
@@ -373,7 +498,7 @@ update_script() {
 
 show_stats() {
   if [[ ! -f "$OUTPUT_FILE" ]]; then
-    echo "❌ Файл с конфигами не найден. Сначала запусти парсинг."
+    echo "❌ Файл с конфигами не найден."
     return
   fi
   local count=$(wc -l < "$OUTPUT_FILE")
@@ -381,13 +506,14 @@ show_stats() {
   echo "  Всего конфигов: $count"
   echo "  Дата: $(date -r "$OUTPUT_FILE")"
   echo "  URL проверки: $CHECK_URL"
-  echo "  Максимум: $MAX_CONFIGS"
+  echo "  Режим: $CHECK_MODE"
+  echo "  Потоков: $THREADS"
+  echo "  Цель: $TARGET_WORKING"
 }
 
 # =========================== MAIN ===========================
 load_config
 
-# Автоматический режим
 if [[ "$1" == "--auto" ]]; then
   parse_and_check
   if [[ -f "$OUTPUT_FILE" ]]; then
@@ -396,19 +522,21 @@ if [[ "$1" == "--auto" ]]; then
   exit 0
 fi
 
-# Интерактивный режим
 while true; do
   show_menu
   case $choice in
     1) parse_and_check ;;
     2) setup_check_url ;;
-    3) show_stats ;;
-    4) setup_auto_interval ;;
-    5) setup_max_configs ;;
-    6) reboot_system ;;
-    7) push_to_github ;;
-    8) update_script ;;
-    9) echo "👋 Выход..."; exit 0 ;;
+    3) setup_check_mode ;;
+    4) setup_threads ;;
+    5) setup_target_working ;;
+    6) setup_auto_interval ;;
+    7) show_stats ;;
+    8) shutdown_system ;;
+    9) reboot_system ;;
+    10) push_to_github ;;
+    11) update_script ;;
+    12) echo "👋 Выход..."; exit 0 ;;
     *) echo "❌ Неверный выбор" ;;
   esac
   read -p "Нажмите Enter для продолжения..."
